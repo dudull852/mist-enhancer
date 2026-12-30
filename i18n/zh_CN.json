@@ -5,6 +5,7 @@
   "tabColor": "颜色与透明",
   "tabBg": "背景图",
   "tabFont": "字体",
+  "tabRef": "双链",
   "tabIcon": "文档树图标",
   "tabAbout": "关于",
   "save": "保存",
