@@ -132,6 +132,10 @@ const DEFAULT_STATE = {
        都吃 --mist-line，一处设透明三条一起消失。
        ⚠️ 这条线是 0.2.10 老板特意要求补回来的，所以别默认关，只放在预设里。 */
     line: "",
+    /* 双链（0.2.38）：空 = 跟随原生。分浅/暗两套记忆，直接复用自绘取色器
+       openColorPicker 的 state[editMode][key] 映射，别再另造一套取色逻辑。 */
+    refTextColor: "",
+    refLineColor: "#3575f0",
   },
   dark: {
     sideColor: "#282a30",
@@ -144,6 +148,8 @@ const DEFAULT_STATE = {
     topAlpha: 100,
     accent: "",
     line: "",
+    refTextColor: "",
+    refLineColor: "",   /* 暗色沿用主题默认 #b388ff，不硬编码 */
   },
   bg: { img: "", fit: "cover", pos: "center", scope: "window" },
   font: { editorFont: "", editorSize: 16, treeFont: "", treeSize: 14, titleSize: 26,
@@ -165,6 +171,12 @@ const DEFAULT_STATE = {
      内容少时仍保持窄、不拉伸。实现是给 html 打 data-mist-table-fit，
      由 theme.css 里 [data-mist-table-fit] 那段接管表格尺寸。 */
   tableFit: false,
+
+  /* ===== 双链（块引用）样式（0.2.38）=====
+     文字粗度与虚线粗细全局共用；文字颜色 / 虚线颜色按浅暗分套，存在 light/dark 里。
+     四项都经 apply() 写成 <html> 上的 --mist-ref-* 变量，由 ensureStyle() 注入的
+     refCss() 接管原生规则（见 refCss 注释）。只在薄雾主题生效，clear() 会撤干净。 */
+  ref: { weight: 600, thick: 1.5 },
 
   /* ===== 浮动面板（0.2.9）=====
      浮动布局 = 侧边面板「取消固定」后压在编辑区之上的浮层（DOM 上带 layout--float）。
@@ -1607,6 +1619,10 @@ class MistEnhancer extends Plugin {
        再多收起时右缘就露出一条。 */
     const leftGap = Math.min(gap, 6);
     const filter = `blur(${blur}px) saturate(${sat}%)`;
+    /* 外阴影（亮/暗共用，跟随「阴影」滑块）；顶部那道 1px 白高光单独处理 */
+    const outerShadow =
+      `0 ${(sh * 40).toFixed(1)}px ${(sh * 180).toFixed(1)}px rgba(31,38,135,${(sh * 0.55).toFixed(3)}),` +
+      ` 0 2px 8px rgba(0,0,0,${(sh * 0.22).toFixed(3)})`;
     const out = [
       `${P} .layout--float{top:calc(112px + ${gap}px);bottom:calc(82px + ${gap}px);translate:${leftGap}px 0;}`,
       `${P}:not([data-theme-mode="dark"]) .layout--float{background:rgba(255,255,255,${alpha}) !important;}`,
@@ -1616,14 +1632,24 @@ class MistEnhancer extends Plugin {
       `  overflow:hidden !important;`,
       `  backdrop-filter:${filter} !important;`,
       `  -webkit-backdrop-filter:${filter} !important;`,
-      `  box-shadow:0 ${(sh * 40).toFixed(1)}px ${(sh * 180).toFixed(1)}px rgba(31,38,135,${(sh * 0.55).toFixed(3)}),`,
-      `             0 2px 8px rgba(0,0,0,${(sh * 0.22).toFixed(3)}),`,
+      `  box-shadow:${outerShadow},`,
       `             inset 0 1px 0 rgba(255,255,255,.7) !important;`,
       /* 接管原生 .2s/.3s：收起的手感也跟着这里的时长/缓动走 */
       `  transition:transform var(--mist-float-dur,300ms) var(--mist-float-ease,cubic-bezier(.16,1,.3,1)),`,
       `             opacity var(--mist-float-dur,300ms) var(--mist-float-ease,cubic-bezier(.16,1,.3,1)) !important;`,
       `}`,
     ];
+    /* 【2026-12-30】暗色下不要玻璃外壳顶部那道白高光。
+       截图取色：浮动文档树顶边 y=31 是 (186,186,186)，面板内部 (44,44,44)，
+       正是 `inset 0 1px 0 rgba(255,255,255,.7)` 叠在深色底上（0.7*255+0.3*44≈192）。
+       亮色下这条高光是玻璃质感的一部分，保留；暗色只在**这一条** box-shadow 上
+       去掉 inset 项，圆角 / 模糊 / 颗粒 / 外阴影 / 动画 / 图钉全部原样。
+       ❶ 必须整条 box-shadow 覆盖（CSS 没有「只删其中一项」的写法），所以用同一个
+         outerShadow 常量，阴影滑块改了两边也不会跑偏；
+       ❷ 选择器比上面多一个 [data-theme-mode="dark"]，同 !important 时特异性更高，稳赢；
+       ❸ 别去动主题 2.8c 的 border/box-shadow 清理——那管的是文档树内置顶区，
+         这条是浮动外壳的插件注入样式，两者不是同一条线。 */
+    out.push(`${P}[data-theme-mode="dark"] .layout--float{box-shadow:${outerShadow} !important;}`);
     /* 磨砂颗粒：一层 SVG noise，纯 blur 是"雾"，加了颗粒才是"磨砂" */
     if (f.grain) {
       out.push(
@@ -1830,6 +1856,42 @@ class MistEnhancer extends Plugin {
     ];
   }
 
+  /* 双链（块引用）样式接管（0.2.38）。
+     ------------------------------------------------------------------
+     思源原生在 base.css 里给 span[data-type~=block-ref] 画的是「渐变虚线」：
+       --protyle-ref-line-color: var(--b3-protyle-inline-blockref-color)
+       padding-bottom:2px
+       background-image: repeating-linear-gradient(to right, var(--protyle-ref-line-color) 0 6px, transparent 6px 9px)
+       background-size:9px 1px; background-position:left bottom; box-decoration-break:clone
+     所以「改虚线颜色」不能改 border-color，得覆盖 --protyle-ref-line-color；
+     「改虚线粗细」改的是 background-size 的第二个值，不是 border-width。
+     文字本身原生没有 color（继承正文色）、没有 font-weight，直接补两条即可。
+
+     ⚠️ 选择器前挂 html[data-mist-plugin] 提高特异性，压过原生同款选择器；
+        插件 style 标签在 head 末尾（后写），两头都占，不必用 !important。
+     ⚠️ 绝不碰 ul/li 容器级 hit-test、height、pointer-events（2.8b 的教训）；
+        也别碰 virtual-block-ref（那套是 border-bottom:1px dashed）与
+        file-annotation-ref（虚线色取 --b3-protyle-inline-fileref-color，另一套）。
+     空值回落：--mist-ref-* 被 clear()/恢复原生撤掉时，var() 的 fallback 让样式
+     完全回到思源原生，插件停用后不留痕迹。 */
+  refCss() {
+    const P = "html[" + FLAG_ATTR + "]";
+    const sel = [
+      ".protyle-wysiwyg [data-node-id] span[data-type~=block-ref]:not(.av__celltext)",
+      ".protyle-wysiwyg [data-table-cell-node] span[data-type~=block-ref]:not(.av__celltext)",
+      ".table__cell-rich [data-node-id] span[data-type~=block-ref]:not(.av__celltext)",
+      ".table__cell-rich [data-table-cell-node] span[data-type~=block-ref]:not(.av__celltext)",
+    ];
+    return [
+      sel.map((s) => P + " " + s).join(",\n") + "{",
+      "  font-weight:var(--mist-ref-weight,inherit);",
+      "  color:var(--mist-ref-text-color,inherit);",
+      "  --protyle-ref-line-color:var(--mist-ref-line-color,var(--b3-protyle-inline-blockref-color));",
+      "  background-size:9px var(--mist-ref-thick,1px);",
+      "}",
+    ];
+  }
+
   ensureStyle(force) {
     let el = document.getElementById(STYLE_ID);
     if (el) {
@@ -1865,6 +1927,7 @@ class MistEnhancer extends Plugin {
       `  background-color:#1c1e22 !important;`,
       `  background-blend-mode:multiply;`,
       `}`,
+      ...this.refCss(),
       ...this.floatCss(),
       ...this.pinCss(),
       ...this.dialogCss(),
@@ -1874,181 +1937,244 @@ class MistEnhancer extends Plugin {
     return el;
   }
 
+  /* ================= 设置面板 · 重设计版式（0.2.39 · 2026-12-30）=================
+     视觉来源：原型/设置面板-重设计.html（品牌头 + 模式条 + 82px 分组竖导航 + 卡片分区）。
+     ❗只换外观，不动功能：所有 .mist-* 功能类 / data-* 属性 / id 一律沿用，
+       bindDialog / syncControls / 取色器 / 字体列表 / 图标网格 的查找路径保持不变。
+     ❗三套形态共用同一份 DOM：
+       · 900×640 弹窗   —— .mist-dlg（下表主体版式）
+       · 348px 右侧停靠 —— 祖先 .mist-dock（原型正是 380px dock 的构图，只做微调）
+       · 手机全屏 Dialog —— html[data-mist-mobile]（导航回落成横排胶囊、行改竖排） */
   dialogCss() {
     return [
-      `.mist-dlg{display:flex;height:100%;min-height:480px;}`,
+      /* ---- 设计变量（作用域只在本面板，绝不污染思源全局） ---- */
+      `.mist-dlg{`,
+      `  --m-blue:#3575f0;--m-blue-soft:#eaf1ff;--m-blue-ink:#2b62d0;`,
+      `  --m-bg:#f4f6f9;--m-panel:#fff;--m-card:#fff;--m-line:#e7eaf0;--m-line2:#f0f2f6;`,
+      `  --m-ink:#1c212b;--m-ink2:#4c5566;--m-muted:#929bab;--m-track:#e8ebf1;`,
+      `  --m-shadow:0 1px 2px rgba(24,36,66,.035),0 6px 18px rgba(24,36,66,.035);`,
+      `  display:flex;flex-direction:column;height:100%;min-height:0;`,
+      `  background:var(--m-bg);color:var(--m-ink);font-size:13px;`,
+      `  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;`,
+      `  -webkit-font-smoothing:antialiased;`,
+      `}`,
+      `html[data-theme-mode="dark"] .mist-dlg{`,
+      `  --m-blue:#6c9cff;--m-blue-soft:#26324a;--m-blue-ink:#8bb0ff;`,
+      `  --m-bg:#15171b;--m-panel:#1c1f25;--m-card:#22262d;--m-line:#323741;--m-line2:#2a2e37;`,
+      `  --m-ink:#e8ebf0;--m-ink2:#aab2bf;--m-muted:#767f8e;--m-track:#343a45;`,
+      `  --m-shadow:0 1px 2px rgba(0,0,0,.16),0 6px 18px rgba(0,0,0,.14);`,
+      `}`,
       `.mist-dlg *{box-sizing:border-box;}`,
-      `.mist-nav{width:132px;flex:0 0 132px;padding:8px 6px;border-right:1px solid var(--b3-border-color);overflow:auto;}`,
-      `.mist-nav button{display:block;width:100%;text-align:left;padding:6px 10px;margin-bottom:2px;border:0;border-radius:var(--b3-border-radius);background:transparent;color:var(--b3-theme-on-surface);font-size:13px;cursor:pointer;line-height:1.6;}`,
-      `.mist-nav button:hover{background:var(--b3-list-hover);}`,
-      `.mist-nav button.on{background:var(--b3-theme-primary-lightest,var(--b3-list-hover));color:var(--b3-theme-primary);}`,
-      `.mist-main{flex:1;min-width:0;overflow:auto;padding:14px 20px 24px;}`,
-      `.mist-pane{display:none;}`,
-      `.mist-pane.on{display:block;}`,
-      `.mist-grp{font-size:12px;color:var(--b3-theme-on-surface);letter-spacing:.4px;margin:16px 0 8px;font-weight:500;}`,
-      `.mist-grp:first-child{margin-top:0;}`,
-      `.mist-row{display:flex;align-items:center;gap:12px;padding:8px 0;min-height:34px;}`,
-      `.mist-row .mist-lb{flex:0 0 106px;font-size:13px;color:var(--b3-theme-on-background);}`,
-      `.mist-row .mist-ctl{flex:1;min-width:0;display:flex;align-items:center;gap:8px;}`,
-      `.mist-hint{font-size:12px;color:var(--b3-theme-on-surface);line-height:1.65;margin:4px 0 12px;}`,
-      `.mist-sep{height:1px;background:var(--b3-border-color);margin:14px 0;}`,
-      `.mist-mode{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap;align-items:center;}`,
-      `.mist-mode button{padding:3px 14px;border-radius:12px;border:1px solid var(--b3-border-color);background:transparent;color:var(--b3-theme-on-surface);font-size:12px;cursor:pointer;line-height:1.8;}`,
-      `.mist-mode button.on{background:var(--b3-theme-primary);border-color:var(--b3-theme-primary);color:#fff;}`,
-      /* 0.2.20 明暗提示：正在编辑的那一套 ≠ 当前界面时必须说清楚，
-         否则「拖了滑块没反应」会被当成主题坏了。 */
-      `.mist-mode-hint{margin:0 0 0 auto;font-size:11px;line-height:1.55;color:var(--b3-theme-on-surface-light);}`,
-      `.mist-mode-hint b{font-weight:600;color:var(--b3-theme-on-surface);}`,
+      `.mist-dlg button,.mist-dlg input,.mist-dlg select{font-family:inherit;}`,
+      `.mist-dlg button{cursor:pointer;}`,
+
+      /* ---- 自绘线性图标（0.2.39 修复 2026-12-30）----
+         思源全局样式里有 svg{fill:currentColor} 一类规则；而 fill="none" 写在
+         svg 标签上是 presentation attribute，优先级比任何 CSS 规则都低 ⇒ 被顶成
+         实心 currentColor，导航 8 个图标全变黑/蓝色块（红框反馈）。这里用 CSS
+         规则直接给 svg 与其图形子元素定死 fill:none / stroke:currentColor，
+         并加 !important 兜底；只作用于带 .mist-ico 的自绘图标，绝不影响思源
+         那些需要 fill 的 <use> symbol 图标。 */
+      `.mist-dlg svg.mist-ico{fill:none!important;stroke:currentColor!important;stroke-linecap:round;stroke-linejoin:round;}`,
+      `.mist-dlg svg.mist-ico > *{fill:none!important;stroke:currentColor!important;}`,
+      /* 调色板图标里的三个小圆点本来就该是实心的（带 fill 属性） */
+      `.mist-dlg svg.mist-ico > [fill]{fill:currentColor!important;stroke:none!important;}`,
+
+      /* ---- 品牌头 ---- */
+      `.mist-brand{height:56px;flex:0 0 56px;display:flex;align-items:center;gap:10px;padding:0 14px;border-bottom:1px solid var(--m-line2);background:var(--m-panel);}`,
+      `.mist-brand-ico{width:30px;height:30px;flex:0 0 30px;border-radius:9px;background:linear-gradient(145deg,#5b93ff,#3575f0);display:grid;place-items:center;color:#fff;box-shadow:0 3px 9px rgba(53,117,240,.28);}`,
+      `.mist-brand-ico svg{width:17px;height:17px;}`,
+      `.mist-brand-tt{font-size:13.5px;font-weight:650;letter-spacing:-.1px;line-height:1.3;}`,
+      `.mist-brand-sub{font-size:10px;color:var(--m-muted);margin-top:2px;}`,
+      /* 关闭按钮：只在右侧停靠面板显示（弹窗自带 ×，见 openSettings 注释） */
+      `.mist-close{display:none;margin-left:auto;width:26px;height:26px;padding:0;border:0;border-radius:7px;background:transparent;color:var(--m-muted);align-items:center;justify-content:center;}`,
+      `.mist-close svg{width:14px;height:14px;}`,
+      `.mist-close:hover{background:var(--m-bg);color:var(--m-ink);}`,
+      `.mist-dock .mist-close{display:flex;}`,
+
+      /* ---- 模式条（明暗编辑切换，绑定仍走 .mist-mode button） ---- */
+      `.mist-modebar{flex:0 0 auto;display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--m-line2);background:var(--m-panel);}`,
+      `.mist-mode{display:flex;flex:0 0 auto;gap:2px;padding:3px;border:1px solid var(--m-line);border-radius:9px;background:var(--m-bg);}`,
+      `.mist-mode button{width:52px;height:24px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--m-ink2);font-size:11.5px;line-height:24px;}`,
+      `.mist-mode button.on{background:var(--m-panel);color:var(--m-blue);font-weight:600;box-shadow:0 1px 3px rgba(20,30,60,.1);}`,
+      `.mist-mode-hint{margin-left:auto;font-size:10px;line-height:1.45;text-align:right;color:var(--m-muted);}`,
+      `.mist-mode-hint b{color:var(--m-blue);font-weight:600;}`,
       `.mist-mode-hint.warn{color:#b4681c;}`,
       `html[data-theme-mode="dark"] .mist-mode-hint.warn{color:#e3a558;}`,
-      /* 侧栏停靠面板只有 300px 宽：提示独占一行 */
-      `.mist-dock .mist-mode-hint{flex:1 0 100%;margin:2px 0 0;}`,
-      `html[data-mist-mobile] .mist-mode-hint{flex:1 0 100%;margin:6px 0 0;font-size:12px;}`,
-      `.mist-range{flex:1;min-width:0;}`,
-      `.mist-num{width:52px;flex:0 0 52px;text-align:right;font-size:12px;color:var(--b3-theme-on-surface);font-variant-numeric:tabular-nums;}`,
-      `.mist-sw{width:26px;height:26px;flex:0 0 26px;display:inline-block;border:1px solid var(--b3-border-color);border-radius:6px;cursor:pointer;box-shadow:inset 0 0 0 1px rgba(0,0,0,.09);}`,
-      `.mist-sw.on{border-color:var(--b3-theme-primary);box-shadow:inset 0 0 0 1px rgba(0,0,0,.09),0 0 0 2px var(--b3-theme-primary-lightest,rgba(0,122,255,.22));}`,
 
-      /* ---- 自绘取色器 ----
-         原来点色块调的是 input[type=color]。Electron 里那会拉起**系统取色面板**：
-         位置钉在窗口左上角、压住文档树，而且拖不动 —— 鼠标在右边点，眼睛得跑
-         到左边看。这里改成原地展开，跟着行往下走。 */
-      `.mist-cp{display:none;padding:9px;margin:2px 0 10px;border:1px solid var(--b3-border-color);border-radius:8px;background:var(--b3-theme-surface);}`,
+      /* ---- 主体：分组竖导航 + 内容 ---- */
+      `.mist-body{flex:1;display:flex;min-height:0;}`,
+      `.mist-nav{width:82px;flex:0 0 82px;border-right:1px solid var(--m-line2);background:var(--m-bg);overflow:auto;padding-bottom:20px;}`,
+      `.mist-nav::-webkit-scrollbar,.mist-main::-webkit-scrollbar{width:6px;}`,
+      `.mist-nav::-webkit-scrollbar-thumb,.mist-main::-webkit-scrollbar-thumb{background:rgba(120,130,145,.3);border-radius:6px;}`,
+      `.mist-nav-g{font-size:9.5px;letter-spacing:1px;font-weight:600;color:var(--m-muted);padding:11px 10px 4px;}`,
+      `.mist-nav button{position:relative;display:flex;flex-direction:column;align-items:center;gap:5px;width:calc(100% - 12px);margin:1px 6px;padding:7px 3px 6px;border:0;border-radius:9px;background:transparent;color:var(--m-ink2);font-size:10.5px;line-height:1.2;transition:.15s;}`,
+      `.mist-nav button svg{width:17px;height:17px;stroke-width:1.6;}`,
+      `.mist-nav button:hover{background:var(--m-line2);}`,
+      `.mist-nav button.on{background:var(--m-blue-soft);color:var(--m-blue);font-weight:600;}`,
+      `.mist-nav button.on::before{content:"";position:absolute;left:-6px;top:9px;bottom:9px;width:2px;border-radius:2px;background:var(--m-blue);}`,
+      `.mist-main{flex:1;min-width:0;overflow:auto;padding:16px 13px 30px;}`,
+      `.mist-pane{display:none;}`,
+      `.mist-pane.on{display:block;}`,
+      `.mist-pane-head{display:flex;align-items:flex-start;gap:8px;margin-bottom:13px;}`,
+      `.mist-pane-tt{font-size:16px;font-weight:650;letter-spacing:-.3px;}`,
+      `.mist-pane-sub{font-size:11px;line-height:1.55;color:var(--m-muted);margin-top:4px;}`,
+      `.mist-pane-act{margin-left:auto;flex:0 0 auto;}`,
+
+      /* ---- 卡片分区（重设计的核心：每个功能区一张卡） ---- */
+      `.mist-card{background:var(--m-card);border:1px solid var(--m-line);border-radius:12px;padding:12px;margin-bottom:10px;box-shadow:var(--m-shadow);}`,
+      `.mist-card-h{display:flex;align-items:center;gap:9px;margin-bottom:10px;}`,
+      `.mist-card-ico{width:28px;height:28px;flex:0 0 28px;border-radius:8px;background:var(--m-blue-soft);color:var(--m-blue);display:grid;place-items:center;}`,
+      `.mist-card-ico svg{width:15px;height:15px;stroke-width:1.7;}`,
+      `.mist-card-tt{font-size:12.5px;font-weight:600;line-height:1.3;}`,
+      `.mist-card-desc{font-size:10px;line-height:1.4;color:var(--m-muted);margin-top:2px;}`,
+      `.mist-card-tag{margin-left:auto;font-size:9.5px;color:var(--m-muted);background:var(--m-bg);border:1px solid var(--m-line);border-radius:5px;padding:2px 6px;white-space:nowrap;flex:0 0 auto;}`,
+      /* 旧模板的分组标题由卡片头取代；隐藏但仍留在 DOM，避免动功能节点 */
+      `.mist-grp,.mist-sep{display:none;}`,
+      `.mist-row{display:flex;align-items:center;gap:9px;min-height:31px;padding:3px 0;}`,
+      `.mist-row .mist-lb{width:68px;flex:0 0 68px;font-size:11.5px;color:var(--m-ink2);}`,
+      `.mist-row .mist-ctl{flex:1;min-width:0;display:flex;align-items:center;gap:7px;flex-wrap:wrap;}`,
+      `.mist-num{width:38px;flex:0 0 38px;text-align:right;font-size:10.5px;color:var(--m-muted);font-variant-numeric:tabular-nums;}`,
+      `.mist-hint{font-size:10.5px;line-height:1.65;color:var(--m-muted);margin-top:9px;padding-top:9px;border-top:1px dashed var(--m-line);}`,
+      `.mist-hint[style*="margin:0"]{margin:0;padding:0;border:0;}`,
+      /* 行内说明文字（开关旁的 long hint）另起一行铺满卡片，别和 15px 复选框挤成一细条 */
+      `.mist-ctl .mist-hint[style*="margin:0"]{flex:1 1 100%;}`,
+      `.mist-info{background:var(--m-blue-soft);border:0;border-radius:7px;padding:8px 9px;color:var(--m-blue-ink);margin:0 0 11px;}`,
+
+      /* ---- 控件：滑块 / 色块 / 按钮 / 分段 / 下拉 / 输入 ---- */
+      `.mist-range{flex:1;min-width:0;-webkit-appearance:none;appearance:none;height:4px;border-radius:4px;outline:none;cursor:pointer;background:linear-gradient(to right,var(--m-blue) var(--p,50%),var(--m-track) var(--p,50%));}`,
+      `.mist-range::-webkit-slider-thumb{-webkit-appearance:none;width:13px;height:13px;border-radius:50%;background:#fff;border:2px solid var(--m-blue);box-shadow:0 1px 4px rgba(20,30,60,.2);cursor:pointer;}`,
+      `.mist-range::-moz-range-thumb{width:11px;height:11px;border-radius:50%;background:#fff;border:2px solid var(--m-blue);box-shadow:0 1px 4px rgba(20,30,60,.2);cursor:pointer;}`,
+      `.mist-sw{width:22px;height:22px;flex:0 0 22px;display:inline-block;border:1px solid var(--m-line);border-radius:6px;cursor:pointer;box-shadow:inset 0 0 0 1px rgba(0,0,0,.07);transition:.15s;}`,
+      `.mist-sw.on{outline:2px solid var(--m-blue);outline-offset:2px;}`,
+      `.mist-btn{height:27px;padding:0 9px;border-radius:7px;border:1px solid var(--m-line);background:var(--m-panel);color:var(--m-ink2);font-size:11px;line-height:1.4;white-space:nowrap;transition:.15s;}`,
+      `.mist-btn:hover{border-color:var(--m-blue);color:var(--m-blue);}`,
+      `.mist-btn.primary{background:var(--m-blue);border-color:var(--m-blue);color:#fff;}`,
+      `.mist-btn.primary:hover{filter:brightness(1.07);color:#fff;}`,
+      `.mist-btn[style*="flex:0 0 auto"]{flex:0 0 auto;}`,
+      `.mist-seg{display:flex;flex:1;min-width:0;gap:2px;padding:3px;border:1px solid var(--m-line);border-radius:8px;background:var(--m-bg);}`,
+      `.mist-seg button{flex:1;min-width:0;height:23px;padding:0 3px;border:0;border-radius:6px;background:transparent;color:var(--m-ink2);font-size:10.5px;line-height:1;white-space:nowrap;}`,
+      `.mist-seg button.on{background:var(--m-panel);color:var(--m-blue);font-weight:600;box-shadow:0 1px 3px rgba(20,30,60,.1);}`,
+      `.mist-preset{height:27px;padding:0 10px;border-radius:7px;border:1px solid var(--m-line);background:var(--m-panel);color:var(--m-ink2);font-size:11px;white-space:nowrap;}`,
+      `.mist-preset:hover{border-color:var(--m-blue);color:var(--m-blue);}`,
+      `.mist-preset.on{border-color:var(--m-blue);color:var(--m-blue);background:var(--m-blue-soft);}`,
+      `.mist-dlg select[data-k],.mist-dlg .b3-select{flex:1;min-width:0;height:27px;padding:0 7px;border:1px solid var(--m-line);border-radius:7px;background:var(--m-panel);color:var(--m-ink);font-size:11px;outline:none;}`,
+      `.mist-dlg select[data-k]:focus,.mist-dlg .b3-select:focus{border-color:var(--m-blue);}`,
+      `.mist-dlg .b3-text-field{flex:1;min-width:0;height:27px;padding:0 8px;border:1px solid var(--m-line);border-radius:7px;background:var(--m-panel);color:var(--m-ink);font-size:11px;outline:none;}`,
+      `.mist-dlg .b3-text-field:focus{border-color:var(--m-blue);}`,
+      `.mist-dlg input[type="checkbox"]{accent-color:var(--m-blue);width:15px;height:15px;cursor:pointer;}`,
+      `.mist-dlg input[type="number"][data-k]{flex:0 0 88px;width:88px;}`,
+
+      /* ---- 自绘取色器：沿用功能类，套原型的「卡片内嵌 picker」外观 ----
+         注意 .mist-cp 由 ensureColorPicker 建在 root 上、openColorPicker 再搬到
+         色块所在 .mist-row 的下一行 ⇒ 天然落在同一张卡片里，正是原型的内嵌取色器。 */
+      `.mist-cp{display:none;margin-top:10px;padding:10px;border:1px solid var(--m-line);border-radius:10px;background:var(--m-bg);}`,
       `.mist-cp.on{display:block;}`,
-      `.mist-cp-sv{position:relative;height:104px;border-radius:6px;cursor:crosshair;touch-action:none;background:linear-gradient(to top,#000,rgba(0,0,0,0)),linear-gradient(to right,#fff,#f00);box-shadow:inset 0 0 0 1px rgba(0,0,0,.12);}`,
-      `.mist-cp-dot{position:absolute;width:12px;height:12px;margin:-6px 0 0 -6px;border-radius:50%;border:2px solid #fff;box-shadow:0 0 0 1px rgba(0,0,0,.45),0 1px 3px rgba(0,0,0,.3);pointer-events:none;}`,
-      `.mist-cp-hue{position:relative;height:12px;margin:11px 0;border-radius:6px;cursor:pointer;touch-action:none;background:linear-gradient(to right,#f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00);}`,
-      `.mist-cp-hdot{position:absolute;top:50%;width:12px;height:12px;margin:-6px 0 0 -6px;border-radius:50%;background:#fff;border:1px solid rgba(0,0,0,.3);box-shadow:0 1px 2px rgba(0,0,0,.35);pointer-events:none;}`,
-      `.mist-cp-foot{display:flex;align-items:center;gap:6px;}`,
-      `.mist-cp-prev{width:26px;height:26px;flex:0 0 26px;border-radius:6px;border:1px solid var(--b3-border-color);}`,
-      `.mist-cp-hex{flex:1;min-width:0;height:26px;font-size:12px;text-transform:uppercase;font-variant-numeric:tabular-nums;}`,
-      `.mist-cp-foot .mist-btn{padding:2px 8px;line-height:1.7;}`,
-      `.mist-dock .mist-cp-sv{height:92px;}`,
-      `.mist-preset{padding:3px 13px;border-radius:12px;border:1px solid var(--b3-border-color);background:transparent;color:var(--b3-theme-on-surface);font-size:12px;cursor:pointer;line-height:1.8;}`,
-      `.mist-preset:hover{border-color:var(--b3-theme-primary);color:var(--b3-theme-primary);}`,
-      `.mist-preset.on{border-color:var(--b3-theme-primary);color:var(--b3-theme-primary);background:var(--b3-theme-primary-lightest,rgba(0,122,255,.1));}`,
-      `select[data-k]{width:auto;min-width:230px;}`,
-      `.mist-thumb{width:100%;height:88px;border-radius:8px;border:1px solid var(--b3-border-color);background-size:cover;background-position:center;margin-bottom:8px;}`,
-      `.mist-scenes{display:grid;grid-template-columns:repeat(auto-fill,minmax(86px,1fr));gap:8px;margin-bottom:6px;}`,
-      `.mist-scene{position:relative;border:1px solid var(--b3-border-color);border-radius:10px;overflow:hidden;cursor:pointer;aspect-ratio:16/10;background-size:cover;background-position:center;transition:border-color .15s ease;}`,
-      `.mist-scene:hover{border-color:var(--b3-theme-primary);}`,
-      `.mist-scene.on{border-color:var(--b3-theme-primary);box-shadow:0 0 0 2px var(--b3-theme-primary-lightest,rgba(0,122,255,.22));}`,
-      `.mist-scene .lb{position:absolute;left:0;right:0;bottom:0;font-size:11px;color:#fff;text-align:center;padding:2px 0;background:linear-gradient(transparent,rgba(0,0,0,.55));text-shadow:0 1px 2px rgba(0,0,0,.6);}`,
-      `.mist-scene .grp{position:absolute;top:4px;left:5px;font-size:10px;color:#fff;background:rgba(0,0,0,.4);border-radius:6px;padding:0 5px;}`,
-      `.mist-btn{padding:4px 12px;border-radius:var(--b3-border-radius);border:1px solid var(--b3-border-color);background:var(--b3-theme-surface);color:var(--b3-theme-on-surface);font-size:12px;cursor:pointer;line-height:1.9;}`,
-      `.mist-btn:hover{border-color:var(--b3-theme-primary);color:var(--b3-theme-primary);}`,
-      `.mist-btn.primary{background:var(--b3-theme-primary);border-color:var(--b3-theme-primary);color:#fff;}`,
-      `.mist-icon-cur{display:flex;align-items:center;gap:8px;}`,
-      `.mist-icon-cur svg{width:18px;height:18px;}`,
-      `.mist-icon-cur code{font-size:12px;color:var(--b3-theme-on-surface);}`,
-      `.mist-picker{display:none;border:1px solid var(--b3-border-color);border-radius:8px;padding:8px;margin:2px 0 10px;}`,
-      `.mist-picker.on{display:block;}`,
+      `.mist-cp-sv{position:relative;height:104px;border-radius:7px;cursor:crosshair;touch-action:none;background:linear-gradient(to top,#000,transparent),linear-gradient(to right,#fff,transparent),hsl(0 100% 50%);}`,
+      `.mist-cp-dot{position:absolute;width:12px;height:12px;border-radius:50%;border:2px solid #fff;box-shadow:0 0 0 1px rgba(0,0,0,.35);transform:translate(-50%,-50%);pointer-events:none;}`,
+      `.mist-cp-hue{position:relative;height:10px;margin-top:9px;border-radius:6px;cursor:pointer;touch-action:none;background:linear-gradient(to right,#f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00);}`,
+      `.mist-cp-hdot{position:absolute;top:50%;width:12px;height:12px;border-radius:50%;border:2px solid #fff;box-shadow:0 0 0 1px rgba(0,0,0,.3);transform:translate(-50%,-50%);pointer-events:none;}`,
+      `.mist-cp-foot{display:flex;align-items:center;gap:6px;margin-top:9px;}`,
+      `.mist-cp-prev{width:26px;height:26px;flex:0 0 26px;border-radius:6px;border:1px solid var(--m-line);}`,
+      `.mist-cp-hex{flex:1;min-width:0;}`,
+      `.mist-cp-foot .mist-btn{padding:0 8px;}`,
+
+      /* ---- 功能面板：场景 / 缩略图 / 图标 / 字体 / 状态 ---- */
+      `.mist-scenes{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;}`,
+      `.mist-scene{position:relative;border:2px solid transparent;border-radius:8px;overflow:hidden;cursor:pointer;aspect-ratio:16/10;background-size:cover;background-position:center;transition:border-color .15s;}`,
+      `.mist-scene:hover{border-color:var(--m-blue);}`,
+      `.mist-scene.on{border-color:var(--m-blue);}`,
+      `.mist-scene .lb{position:absolute;left:0;right:0;bottom:0;font-size:9px;color:#fff;text-align:center;padding:2px 0;background:rgba(0,0,0,.26);}`,
+      `.mist-scene .grp{position:absolute;top:4px;left:5px;font-size:9px;color:#fff;background:rgba(0,0,0,.4);border-radius:6px;padding:0 5px;}`,
+      `.mist-thumb{width:100%;height:88px;border:1px solid var(--m-line);border-radius:8px;background-size:cover;background-position:center;margin-bottom:8px;}`,
+      `.mist-btn-row{display:flex;gap:6px;flex-wrap:wrap;}`,
+      `.mist-picker,.mist-fontpick{display:none;margin-top:9px;padding:9px;border:1px solid var(--m-line);border-radius:10px;background:var(--m-bg);}`,
+      `.mist-picker.on,.mist-fontpick.on{display:block;}`,
       `.mist-picker-top{display:flex;align-items:center;gap:8px;margin-bottom:6px;}`,
       `.mist-picker-top input{flex:1;min-width:0;}`,
-      `.mist-grid{display:grid;grid-template-columns:repeat(12,1fr);gap:3px;max-height:168px;overflow:auto;padding-right:2px;}`,
-      `.mist-grid .cell{height:26px;display:flex;align-items:center;justify-content:center;border-radius:5px;border:1px solid transparent;cursor:pointer;color:var(--b3-theme-on-surface);}`,
-      `.mist-grid .cell:hover{background:var(--b3-list-hover);}`,
-      `.mist-grid .cell.on{border-color:var(--b3-theme-primary);background:var(--b3-theme-primary-lightest,var(--b3-list-hover));color:var(--b3-theme-primary);}`,
+      `.mist-grid{display:grid;grid-template-columns:repeat(8,1fr);gap:4px;max-height:168px;overflow:auto;padding-right:2px;}`,
+      `.mist-grid .cell{height:26px;display:flex;align-items:center;justify-content:center;border-radius:6px;border:1px solid transparent;cursor:pointer;color:var(--m-ink2);}`,
+      `.mist-grid .cell:hover{background:var(--m-line2);}`,
+      `.mist-grid .cell.on{border-color:var(--m-blue);background:var(--m-blue-soft);color:var(--m-blue);}`,
       `.mist-grid .cell svg{width:15px;height:15px;}`,
-
-      /* ---- 本机字体列表（0.2.11）----
-         原来字体框挂 <datalist>：名单是写死的（不是本机实况），而且 Electron
-         那个原生下拉在 348px 侧栏里会被裁一截、也滚不利索。改成自己的列表：
-         限高 + overflow-y:auto，本机装了多少都能滚着看；每行的名字用该字体
-         自身渲染，旁边一个「永」字（永字八法，中文字形最全的样本）看效果。 */
-      `.mist-fontpick{display:none;border:1px solid var(--b3-border-color);border-radius:8px;padding:8px;margin:6px 0 10px;}`,
-      `.mist-fontpick.on{display:block;}`,
       `.mist-fontlist{max-height:min(260px,46vh);overflow-y:auto;overscroll-behavior:contain;padding-right:2px;}`,
       `.mist-fontlist::-webkit-scrollbar{width:6px;}`,
       `.mist-fontlist::-webkit-scrollbar-thumb{background:rgba(120,130,145,.4);border-radius:6px;}`,
-      `.mist-fontlist::-webkit-scrollbar-thumb:hover{background:rgba(120,130,145,.6);}`,,
-      `.mist-fontlist .fi{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 9px;border-radius:6px;border:1px solid transparent;cursor:pointer;color:var(--b3-theme-on-surface);line-height:1.7;}`,
-      `.mist-fontlist .fi:hover{background:var(--b3-list-hover);}`,
-      `.mist-fontlist .fi.on{border-color:var(--b3-theme-primary);background:var(--b3-theme-primary-lightest,var(--b3-list-hover));color:var(--b3-theme-primary);}`,
-      `.mist-fontlist .fi .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;}`,
+      `.mist-fontlist .fi{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 9px;border-radius:6px;border:1px solid transparent;cursor:pointer;color:var(--m-ink2);line-height:1.7;}`,
+      `.mist-fontlist .fi:hover{background:var(--m-line2);}`,
+      `.mist-fontlist .fi.on{border-color:var(--m-blue);background:var(--m-blue-soft);color:var(--m-blue);}`,
+      `.mist-fontlist .fi .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;}`,
       `.mist-fontlist .fi .pv{flex:0 0 auto;font-size:15px;opacity:.6;}`,
-      `.mist-fontlist .fi.on .pv{opacity:.85;}`,
-      `.mist-empty{font-size:12px;color:var(--b3-theme-on-surface);padding:12px 0;}`,
-      `.mist-about{font-size:12.5px;color:var(--b3-theme-on-surface);line-height:1.9;}`,
-      `.mist-about b{color:var(--b3-theme-on-background);font-weight:500;}`,
-      `.mist-tag{display:inline-block;padding:0 7px;border-radius:9px;font-size:11px;line-height:19px;background:var(--b3-theme-success,#5cb85c);color:#fff;}`,
-      `.mist-tag.warn{background:var(--b3-theme-error,#d9534f);}`,
+      `.mist-empty{font-size:11px;color:var(--m-muted);padding:12px 0;}`,
+      `.mist-icon-cur{display:flex;align-items:center;gap:8px;}`,
+      `.mist-icon-cur svg{width:18px;height:18px;}`,
+      `.mist-icon-cur code{font-size:11px;color:var(--m-ink2);}`,
+      `.mist-about{font-size:11px;color:var(--m-ink2);line-height:1.9;}`,
+      `.mist-about b{color:var(--m-ink);font-weight:600;}`,
+      `.mist-about code{word-break:break-all;}`,
+      `.mist-tag{display:inline-flex;align-items:center;gap:4px;padding:3px 7px;border-radius:5px;font-size:10px;font-weight:600;background:var(--m-blue-soft);color:var(--m-blue);}`,
+      `.mist-tag.warn{background:rgba(217,83,79,.15);color:#d9534f;}`,
+      `.mist-stat{display:flex;align-items:center;justify-content:space-between;font-size:11px;padding:6px 0;border-bottom:1px dashed var(--m-line2);color:var(--m-ink2);}`,
+      `.mist-stat:last-child{border:0;}`,
+      `.mist-stat b{font-weight:600;color:var(--m-ink);}`,
 
-      /* ---- 右侧停靠面板：同一套 DOM，窄栏改成「顶部横排 tab + 内容竖排」。
+      /* ---- 900px 弹窗：内容比侧栏宽，卡片两列排，别拉成一条条长带 ---- */
+      `@media (min-width:700px){`,
+      `  .b3-dialog .mist-main{padding:20px 22px 36px;}`,
+      `  .b3-dialog .mist-card-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-items:start;}`,
+      `  .b3-dialog .mist-card-grid > .mist-card{margin-bottom:0;}`,
+      `  .b3-dialog .mist-card-grid > .mist-info{grid-column:1/-1;margin:0;}`,
+      `}`,
+      `html[data-mist-mobile] .mist-card-grid{display:block;}`,
 
-         弹窗版是左侧竖导航（132px）+ 右侧内容，用在 348px 的侧栏里会只剩
-         216px 给控件，滑块和下拉都挤成一条。所以这里只做布局重排：
-           · .mist-dlg 由横排改竖排，导航条变横向可滚动的 tab
-           · 标签列收窄到 72px，下拉改成 100% 宽（模板里写了 width:180px
-             行内样式，必须 !important 才盖得住）
-           · 图标格子从 12 列降到 8 列，避免每个格子小到点不准 */
-      `.mist-dock{flex:1;min-height:0;height:100%;display:flex;flex-direction:column;overflow:hidden;background:var(--b3-theme-background);position:relative;}`,
-
-      /* ---- 面板右上角的关闭按钮 ----
-         侧栏面板不像弹窗那样自带 ×，只能靠「再点一次右缘图标」关掉；
-         而那个图标平时是 14px 半透明细条里的形状，找不到就等于关不掉。
-         这里补一个真正的关闭入口：点一下 = 派发停靠项的三连事件（等同再点图标）。
-         弹窗版本不显示（弹窗自带 ×，多一个会撞车）。 */
-      `.mist-close{display:none;position:absolute;top:6px;right:8px;width:26px;height:26px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--b3-theme-on-surface);cursor:pointer;align-items:center;justify-content:center;z-index:3;}`,
-      `.mist-close svg{width:14px;height:14px;}`,
-      `.mist-close:hover{background:var(--b3-list-hover);color:var(--b3-theme-on-background);}`,
-      `.mist-dock .mist-close{display:flex;}`,
-      `.mist-dock .mist-dlg{flex:1;min-height:0;height:auto;flex-direction:column;}`,
-      `.mist-dock .mist-nav{display:flex;flex:0 0 auto;flex-wrap:wrap;width:auto;gap:2px;padding:7px 40px 4px 8px;border-right:0;border-bottom:1px solid var(--b3-border-color);white-space:nowrap;overflow:visible;scrollbar-width:none;}`,
-      `.mist-dock .mist-nav button{width:auto;flex:0 0 auto;padding:5px 9px;margin:0 2px 0 0;white-space:nowrap;border-radius:6px;}`,
-      `.mist-dock .mist-main{flex:1;min-height:0;padding:12px 14px 24px;}`,
-      `.mist-dock .mist-row{gap:10px;}`,
+      /* ---- 348px 右侧停靠面板：原型就是 380px dock 的构图 ----
+         ❗不再把导航改成横排 tab（旧版 0.2.19 的做法），分组竖导航在窄栏里
+           反而更清楚；只收窄标签列、让下拉满宽、图标格子降列数。 */
+      `.mist-dock{flex:1;min-height:0;height:100%;display:flex;flex-direction:column;overflow:hidden;position:relative;}`,
+      `.mist-dock .mist-dlg{flex:1;min-height:0;height:auto;}`,
+      `.mist-dock .mist-brand{height:48px;flex:0 0 48px;padding:0 10px;}`,
+      `.mist-dock .mist-modebar{padding:8px 10px;}`,
+      `.mist-dock .mist-mode-hint{flex:1;}`,
+      `.mist-dock .mist-nav{width:76px;flex:0 0 76px;}`,
+      `.mist-dock .mist-main{padding:12px 10px 26px;}`,
+      `.mist-dock .mist-row{gap:7px;}`,
       `.mist-dock .mist-row .mist-ctl{flex-wrap:wrap;}`,
-      `.mist-dock .mist-preset{flex:0 0 auto;white-space:nowrap;padding:3px 9px;margin-right:0 !important;}`,
-      /* 0.2.27：预设从 4 套变 5 套（多了「仿 wolai」），348px 侧栏一行放不下，
-         必须允许换行，否则最后一个按钮被裁掉。 */
+      `.mist-dock .mist-row .mist-lb{flex:0 0 60px;width:60px;font-size:11px;}`,
+      `.mist-dock .mist-num{width:34px;flex:0 0 34px;}`,
+      `.mist-dock select[data-k]{min-width:0;width:100% !important;}`,
+      `.mist-dock .mist-grid{grid-template-columns:repeat(6,1fr);}`,
+      `.mist-dock .mist-scenes{grid-template-columns:repeat(3,1fr);}`,
+      `.mist-dock .mist-thumb{height:66px;}`,
+      `.mist-dock .mist-cp-sv{height:92px;}`,
+      `.mist-dock .mist-preset{flex:0 0 auto;padding:0 8px;}`,
       `#mistPresets{flex-wrap:wrap;row-gap:6px;}`,
       `#mistPresets .mist-preset{margin-right:0 !important;}`,
-      `.mist-dock .mist-row .mist-lb{flex:0 0 72px;font-size:12.5px;}`,
-      `.mist-dock .mist-num{width:44px;flex:0 0 44px;}`,
-      `.mist-dock select[data-k]{min-width:0;width:100% !important;}`,
-      `.mist-dock .mist-grid{grid-template-columns:repeat(8,1fr);}`,
-      `.mist-dock .mist-thumb{height:66px;}`,
-      `.mist-dock .mist-mode{margin-bottom:10px;}`,
-      /* 窄栏里这句解释性文字挤掉的宽度比它值钱，直接收掉；按钮高亮已经说明在编辑哪一套 */
-      `.mist-dock .mist-mode .mist-hint{display:none;}`,
-      `.mist-dock .mist-about code{word-break:break-all;}`,
-      /* ---- 手机端设置页（0.2.19）----
-         思源手机端打开的 Dialog 基本是全屏。桌面那套「132px 左竖导航 + 右内容」
-         在手机上直接崩：<nav> 没有可用宽度 → <button> 按 inline 排成两行、
-         标签和滑块叠在一起，就是「有些乱」的样子。
-         这里只做重排，配色沿用思源变量：
-           · 导航横排成可滚动的胶囊 tab
-           · 标签独占一行、控件另起一行（手机窄，横排一定挤）
-           · 滑块拉高到 28px，手指好按；数值框固定宽度不被压扁 */
-      `html[data-mist-mobile] .mist-dlg{flex-direction:column;height:100%;min-height:0;}`,
-      `html[data-mist-mobile] .mist-nav{display:flex;flex:0 0 auto;width:auto;gap:6px;padding:10px 12px 9px;` +
-        `border-right:0;border-bottom:1px solid var(--b3-border-color);overflow-x:auto;overflow-y:hidden;` +
-        `-webkit-overflow-scrolling:touch;scrollbar-width:none;}`,
+
+      /* ---- 手机全屏 Dialog：导航回落横排胶囊、行改竖排 ---- */
+      `html[data-mist-mobile] .mist-dlg{height:100%;min-height:0;}`,
+      `html[data-mist-mobile] .mist-brand{height:50px;flex:0 0 50px;}`,
+      `html[data-mist-mobile] .mist-nav{display:flex;flex:0 0 auto;width:auto;gap:6px;padding:10px 12px 9px;border-right:0;border-bottom:1px solid var(--m-line);overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;scrollbar-width:none;}`,
       `html[data-mist-mobile] .mist-nav::-webkit-scrollbar{display:none;}`,
-      `html[data-mist-mobile] .mist-nav button{width:auto;flex:0 0 auto;white-space:nowrap;padding:7px 14px;` +
-        `margin:0;border-radius:14px;font-size:13.5px;background:var(--b3-list-hover);line-height:1.5;}`,
-      `html[data-mist-mobile] .mist-nav button.on{background:var(--b3-theme-primary);color:#fff;}`,
+      `html[data-mist-mobile] .mist-nav-g{display:none;}`,
+      `html[data-mist-mobile] .mist-nav button{flex:0 0 auto;flex-direction:row;width:auto;margin:0;gap:6px;padding:7px 14px;border-radius:14px;font-size:13px;background:var(--m-line2);}`,
+      `html[data-mist-mobile] .mist-nav button svg{width:14px;height:14px;}`,
+      `html[data-mist-mobile] .mist-nav button.on{background:var(--m-blue);color:#fff;}`,
+      `html[data-mist-mobile] .mist-nav button.on::before{display:none;}`,
+      `html[data-mist-mobile] .mist-body{flex-direction:column;}`,
       `html[data-mist-mobile] .mist-main{flex:1;min-height:0;padding:14px 14px calc(30px + env(safe-area-inset-bottom,0px));}`,
       `html[data-mist-mobile] .mist-row{flex-wrap:wrap;align-items:flex-start;gap:8px 10px;padding:10px 0;}`,
-      `html[data-mist-mobile] .mist-row .mist-lb{flex:0 0 100%;font-size:13.5px;}`,
+      `html[data-mist-mobile] .mist-row .mist-lb{flex:0 0 100%;width:auto;font-size:13px;}`,
       `html[data-mist-mobile] .mist-row .mist-ctl{flex:1 1 100%;flex-wrap:wrap;gap:8px;}`,
-      `html[data-mist-mobile] .mist-ctl .mist-range{flex:1 1 auto;min-width:140px;height:28px;}`,
-      `html[data-mist-mobile] .mist-ctl .mist-num{width:54px;flex:0 0 54px;font-size:13px;}`,
-      `html[data-mist-mobile] select[data-k]{min-width:0;width:100% !important;}`,
-      `html[data-mist-mobile] .mist-mode button{padding:6px 18px;font-size:13px;}`,
-      `html[data-mist-mobile] .mist-preset{padding:6px 15px;font-size:13px;}`,
-      `html[data-mist-mobile] .mist-btn{padding:8px 16px;font-size:13px;}`,
-      `html[data-mist-mobile] .mist-scenes{grid-template-columns:repeat(3,1fr);gap:8px;}`,
-      `html[data-mist-mobile] .mist-thumb{height:110px;}`,
+      `html[data-mist-mobile] .mist-ctl .mist-range{flex:1 1 auto;min-width:140px;height:4px;margin:8px 0;}`,
+      `html[data-mist-mobile] .mist-ctl .mist-num{width:48px;flex:0 0 48px;font-size:12px;}`,
+      `html[data-mist-mobile] .mist-mode button{width:auto;min-width:52px;white-space:nowrap;padding:0 16px;font-size:12px;}`,
+      `html[data-mist-mobile] .mist-preset{padding:6px 13px;font-size:12px;}`,
+      `html[data-mist-mobile] .mist-btn{padding:0 14px;font-size:12px;}`,
+      `html[data-mist-mobile] .mist-scenes{grid-template-columns:repeat(3,1fr);}`,
       `html[data-mist-mobile] .mist-grid{grid-template-columns:repeat(8,1fr);gap:4px;}`,
       `html[data-mist-mobile] .mist-grid .cell{height:34px;}`,
       `html[data-mist-mobile] .mist-cp-sv{height:150px;}`,
-      `html[data-mist-mobile] .mist-cp-hue{height:16px;margin:14px 0;}`,
-      `html[data-mist-mobile] .mist-cp-foot{flex-wrap:wrap;}`,
-      `html[data-mist-mobile] .mist-fontlist{max-height:44vh;}`,
-      `html[data-mist-mobile] .mist-grp{margin:18px 0 10px;font-size:12.5px;}`,
-      `html[data-mist-mobile] .mist-hint{font-size:12.5px;}`,
+      `html[data-mist-mobile] .mist-hint{font-size:12px;}`,
     ];
   }
 
@@ -2389,6 +2515,24 @@ class MistEnhancer extends Plugin {
     st.setProperty("--mist-tree-weight", (Number(f.treeWeight) || 400));
     st.setProperty("--mist-title-weight", (Number(f.titleWeight) || 600));
 
+    /* 双链（0.2.38）：粗度/粗细全局，颜色按当前明暗模式取。
+       颜色留空就撤变量，让 refCss() 的 var() fallback 回落思源原生。 */
+    const rf = this.state.ref || {};
+    /* 回到原生的 400 / 1px 时直接撤变量，让 refCss 的 fallback 接管 ——
+       否则会把 font-weight 钉死在 400，反而盖掉「字体」页设的正文字重。 */
+    const rw = Number(rf.weight) || 400;
+    const rt = Number(rf.thick) || 1;
+    if (rw !== 400) st.setProperty("--mist-ref-weight", String(rw));
+    else st.removeProperty("--mist-ref-weight");
+    if (rt !== 1) st.setProperty("--mist-ref-thick", rt + "px");
+    else st.removeProperty("--mist-ref-thick");
+    const rtc = String(c.refTextColor || "").trim();
+    const rlc = String(c.refLineColor || "").trim();
+    if (rtc) st.setProperty("--mist-ref-text-color", rtc);
+    else st.removeProperty("--mist-ref-text-color");
+    if (rlc) st.setProperty("--mist-ref-line-color", rlc);
+    else st.removeProperty("--mist-ref-line-color");
+
     /* 全局对比度 */
     const base = TEXT_BASE[mode] || TEXT_BASE.light;
     const cv = this.state.contrast;
@@ -2446,6 +2590,11 @@ class MistEnhancer extends Plugin {
       "--mist-heading-weight",
       "--mist-tree-weight",
       "--mist-title-weight",
+      /* 双链（0.2.38） */
+      "--mist-ref-weight",
+      "--mist-ref-thick",
+      "--mist-ref-text-color",
+      "--mist-ref-line-color",
       "--mist-float-dur",
       "--mist-float-ease",
     ].forEach((v) => st.removeProperty(v));
@@ -3843,69 +3992,102 @@ class MistEnhancer extends Plugin {
     return dlg;
   }
 
+  /* ================= 设置面板 DOM · 重设计版（0.2.39 · 2026-12-30）=================
+     原型/设置面板-重设计.html 的结构：品牌头 → 模式条 → 82px 分组竖导航 → 卡片内容。
+     ❗铁律：只加 wrapper / 图标 / 文案，所有 data-* 属性、容器 id、控件类名与
+       原来的模板逐字保留 ⇒ bindDialog、syncControls、取色器、字体列表、图标网格
+       一行都不用改，功能完全不变。
+     ❗取色器（.mist-cp）由 openColorPicker 插到色块所在 .mist-row 的下一行，
+       卡片化之后它天然落在同一张卡里 —— 就是原型要的「内嵌取色器」。 */
   dialogHtml() {
     const i18n = this.i18n || {};
-    const tabs = [
-      ["look", i18n.tabLook || "外观"],
-      ["color", i18n.tabColor || "颜色与透明"],
-      ["bg", i18n.tabBg || "背景图"],
-      ["float", i18n.tabFloat || "浮动面板"],
-      ["font", i18n.tabFont || "字体"],
-      ["icon", i18n.tabIcon || "文档树图标"],
-      ["about", i18n.tabAbout || "关于"],
+    const I = {
+      look: '<path d="M2 8s2.2-4 6-4 6 4 6 4-2.2 4-6 4-6-4-6-4z"/><circle cx="8" cy="8" r="1.8"/>',
+      color: '<path d="M8 2.2a5.8 5.8 0 100 11.6c1.2 0 1.6-.8 1.1-1.5-.5-.8.1-1.7 1-1.7h1.1A2.6 2.6 0 0014 8a5.8 5.8 0 00-6-5.8z"/><circle cx="5.4" cy="7.6" r=".7" fill="currentColor" stroke="none"/><circle cx="7.4" cy="5.2" r=".7" fill="currentColor" stroke="none"/><circle cx="10.4" cy="5.8" r=".7" fill="currentColor" stroke="none"/>',
+      bg: '<rect x="2" y="2.5" width="12" height="11" rx="1.8"/><path d="M2 10.5l3.2-3 2.6 2.3 2.3-2 3.9 3.2"/><circle cx="5.6" cy="5.9" r="1"/>',
+      float: '<rect x="2" y="3" width="9" height="10" rx="1.6"/><path d="M11 5.5h3v8H6.5"/>',
+      font: '<path d="M3 13L7.4 3h1.2L13 13M4.4 9.6h7.2"/>',
+      ref: '<path d="M6.4 9.6H4.8a2.6 2.6 0 010-5.2h3M9.6 6.4h1.6a2.6 2.6 0 010 5.2h-3"/><path d="M6 8h4"/>',
+      icon: '<rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/>',
+      about: '<circle cx="8" cy="8" r="6"/><path d="M8 7.2v4M8 4.9v.2"/>',
+      reset: '<path d="M2.5 8a5.5 5.5 0 109.4-3.9M2.5 3v2.6h2.6"/>',
+      brand: '<path d="M2 5.5h9M3.5 8.5h9M6 11.5h7"/>',
+    };
+    const svg = (k) =>
+      '<svg class="mist-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">' +
+      (I[k] || I.about) + "</svg>";
+    const card = (ico, tt, desc, body, tag) =>
+      `<section class="mist-card"><div class="mist-card-h"><span class="mist-card-ico">${svg(ico)}</span>` +
+      `<div><div class="mist-card-tt">${tt}</div>${desc ? `<div class="mist-card-desc">${desc}</div>` : ""}</div>` +
+      `${tag ? `<span class="mist-card-tag">${tag}</span>` : ""}</div>${body}</section>`;
+    const head = (tt, sub, act) =>
+      `<div class="mist-pane-head"><div><div class="mist-pane-tt">${tt}</div><div class="mist-pane-sub">${sub}</div></div>` +
+      (act || "") + "</div>";
+    const note = (t, info) => `<div class="mist-hint${info ? " mist-info" : ""}">${t}</div>`;
+    const NAV = [
+      ["外观", [["look", "外观", "look"], ["color", "颜色", "color"], ["bg", "背景", "bg"]]],
+      ["布局", [["float", "浮动", "float"], ["font", "字体", "font"]]],
+      ["增强", [["ref", "双链", "ref"], ["icon", "图标", "icon"]]],
+      ["系统", [["about", "关于", "about"]]],
     ];
-    const nav = tabs
-      .map(([k, label], i) => `<button data-tab="${k}"${i === 0 ? ' class="on"' : ""}>${label}</button>`)
-      .join("");
+    const nav = NAV.map(
+      ([g, items]) =>
+        `<div class="mist-nav-g">${g}</div>` +
+        items.map(([k, label, ico], i) =>
+          `<button data-tab="${k}"${k === "look" ? ' class="on"' : ""}>${svg(ico)}<span>${label}</span></button>`
+        ).join("")
+    ).join("");
 
-    const dark = this.isDark();
     const editDark = this.editMode === "dark";
     return `
 <div class="mist-dlg">
-  <button class="mist-close" title="收起设置面板" aria-label="收起设置面板">
-    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>
-  </button>
-  <nav class="mist-nav">${nav}</nav>
-  <div class="mist-main">
+  <div class="mist-brand">
+    <span class="mist-brand-ico">${svg("brand")}</span>
+    <div><div class="mist-brand-tt">${i18n.pluginName || "薄雾设置"}</div><div class="mist-brand-sub">mist-enhancer · 薄雾主题增强</div></div>
+    <button class="mist-close" title="收起设置面板" aria-label="收起设置面板">
+      <svg class="mist-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+    </button>
+  </div>
+  <div class="mist-modebar">
     <div class="mist-mode">
       <button data-mode="light"${editDark ? "" : ' class="on"'}>浅色</button>
       <button data-mode="dark"${editDark ? ' class="on"' : ""}>暗色</button>
-      ${this.modeHintHtml()}
     </div>
+    ${this.modeHintHtml()}
+  </div>
+  <div class="mist-body">
+    <nav class="mist-nav">${nav}</nav>
+    <div class="mist-main">
 
     <div class="mist-pane on" id="pane-look">
-      <div class="mist-grp">预设</div>
-      <div class="mist-row">
-        <span class="mist-lb">一键套用</span>
-        <span class="mist-ctl" id="mistPresets"></span>
-      </div>
-      <div class="mist-hint">预设会同时写入浅色和暗色两套值，之后仍可随手微调。</div>
-      <div class="mist-grp">全局对比度</div>
+      ${head("外观", "整体观感、对比度与编辑器细节")}
+      <div class="mist-card-grid">
+      ${card("look", "预设", "一键套用，浅色和暗色同时写入", `<div class="mist-btn-row" id="mistPresets"></div>` + note("预设会同时写入浅色和暗色两套值，之后仍可随手微调。"), "一键套用")}
+      ${card("color", "全局对比度", "只影响文字，不动背景", `
       <div class="mist-row">
         <span class="mist-lb">文字对比度</span>
         <span class="mist-ctl">
           <input class="mist-range" type="range" min="0" max="100" step="1" data-k="contrast">
           <span class="mist-num" data-v="contrast"></span>
         </span>
-      </div>
-      <div class="mist-hint">50 = 主题默认。调低文字会往背景色靠（更柔和但更难读），调高会往纯黑/纯白靠。只影响文字，不动背景。</div>
-      <div class="mist-sep"></div>
-      <div class="mist-grp">表格宽度</div>
+      </div>` + note("50 = 主题默认。调低文字会往背景色靠（更柔和但更难读），调高会往纯黑/纯白靠。只影响文字，不动背景。"))}
+      ${card("font", "表格宽度", "超出编辑区时按比例收窄", `
       <div class="mist-row">
         <span class="mist-lb">自适应编辑器宽</span>
         <span class="mist-ctl">
           <input type="checkbox" class="b3-check" data-bool="tableFit">
           <span class="mist-hint" style="margin:0">表格宽度不超过编辑区：超出时按列比例缩到编辑区宽；内容少时仍保持窄、不拉伸</span>
         </span>
+      </div>`)}
+      ${card("about", "当前状态", "", `<div class="mist-about" id="mistStatus"></div>`)}
       </div>
-      <div class="mist-sep"></div>
-      <div class="mist-grp">当前状态</div>
-      <div class="mist-about" id="mistStatus"></div>
     </div>
 
     <div class="mist-pane" id="pane-color">
-      <div class="mist-hint">透明度 100% = 实色（看不见背景图），0% = 完全透出背后的图。四个区域各自独立。</div>
-      <div class="mist-grp">目录 + 左侧停靠栏</div>
+      ${head("颜色与透明", "四个区域各自独立，透明度越低越透出底图")}
+      ${note("透明度 100% = 实色（看不见背景图），0% = 完全透出背后的图。<br>「页签融合至顶栏」时，整条顶栏（左 / 中 / 右）统一由「顶部工具栏」控制；「编辑区」只管正文，不再牵动顶栏。", true)}
+      <div class="mist-card-grid">
+      ${card("color", "目录 + 左侧停靠栏", "冷浅灰底，与笔记区左右分色", `
       <div class="mist-row">
         <span class="mist-lb">颜色</span>
         <span class="mist-ctl"><span class="mist-sw" data-sw="sideColor" title="点一下在下方展开取色器"></span><span class="mist-num" data-v="sideColor"></span></span>
@@ -3913,8 +4095,8 @@ class MistEnhancer extends Plugin {
       <div class="mist-row">
         <span class="mist-lb">透明度</span>
         <span class="mist-ctl"><input class="mist-range" type="range" min="0" max="100" step="1" data-k="sideAlpha"><span class="mist-num" data-v="sideAlpha"></span></span>
-      </div>
-      <div class="mist-grp">编辑区 + 标签页</div>
+      </div>`)}
+      ${card("font", "编辑区（正文）", "正文内容，不管顶栏", `
       <div class="mist-row">
         <span class="mist-lb">颜色</span>
         <span class="mist-ctl"><span class="mist-sw" data-sw="editorColor" title="点一下在下方展开取色器"></span><span class="mist-num" data-v="editorColor"></span></span>
@@ -3922,8 +4104,8 @@ class MistEnhancer extends Plugin {
       <div class="mist-row">
         <span class="mist-lb">透明度</span>
         <span class="mist-ctl"><input class="mist-range" type="range" min="0" max="100" step="1" data-k="editorAlpha"><span class="mist-num" data-v="editorAlpha"></span></span>
-      </div>
-      <div class="mist-grp">顶部工具栏</div>
+      </div>`)}
+      ${card("look", "顶部工具栏 + 页签栏", "融合时整条顶栏统一", `
       <div class="mist-row">
         <span class="mist-lb">颜色</span>
         <span class="mist-ctl"><span class="mist-sw" data-sw="topColor" title="点一下在下方展开取色器"></span><span class="mist-num" data-v="topColor"></span></span>
@@ -3931,8 +4113,8 @@ class MistEnhancer extends Plugin {
       <div class="mist-row">
         <span class="mist-lb">透明度</span>
         <span class="mist-ctl"><input class="mist-range" type="range" min="0" max="100" step="1" data-k="topAlpha"><span class="mist-num" data-v="topAlpha"></span></span>
-      </div>
-      <div class="mist-grp">右侧玻璃面板</div>
+      </div>`)}
+      ${card("float", "右侧玻璃面板", "浮动态下的磨砂层", `
       <div class="mist-row">
         <span class="mist-lb">颜色</span>
         <span class="mist-ctl"><span class="mist-sw" data-sw="dockColor" title="点一下在下方展开取色器"></span><span class="mist-num" data-v="dockColor"></span></span>
@@ -3940,24 +4122,22 @@ class MistEnhancer extends Plugin {
       <div class="mist-row">
         <span class="mist-lb">透明度</span>
         <span class="mist-ctl"><input class="mist-range" type="range" min="0" max="100" step="1" data-k="dockAlpha"><span class="mist-num" data-v="dockAlpha"></span></span>
+      </div>`)}
       </div>
     </div>
 
     <div class="mist-pane" id="pane-bg">
-      <div class="mist-grp">场景预设（点击直接套用，不用上传）</div>
-      <div class="mist-hint">内置底图，点一下就铺成笔记背景。亮色科技图配合「颜色与透明」里调低区域透明度更出彩；暗色下深色底图更协调。底部「彩」即默认多彩渐变。</div>
-      <div id="mistScenes" class="mist-scenes"></div>
-      <div class="mist-grp">当前背景图</div>
+      ${head("背景图", "内置底图或自己上传，铺法与范围可调")}
+      <div class="mist-card-grid">
+      ${card("bg", "场景预设", "点击直接套用，不用上传", `<div id="mistScenes" class="mist-scenes"></div>` + note("内置底图，点一下就铺成笔记背景。亮色科技图配合「颜色与透明」里调低区域透明度更出彩；暗色下深色底图更协调。底部「彩」即默认多彩渐变。"), "内置")}
+      ${card("bg", "当前背景图", "", `
       <div class="mist-thumb" id="mistThumb"></div>
-      <div class="mist-row" style="padding-top:0">
-        <span class="mist-lb"></span>
-        <span class="mist-ctl">
-          <button class="mist-btn primary" data-act="pickBg">选择图片</button>
-          <button class="mist-btn" data-act="clearBg">移除</button>
-          <input type="file" accept="image/*" data-act="bgFile" style="display:none">
-        </span>
-      </div>
-      <div class="mist-grp">作用范围</div>
+      <div class="mist-btn-row">
+        <button class="mist-btn primary" data-act="pickBg">选择图片</button>
+        <button class="mist-btn" data-act="clearBg">移除</button>
+        <input type="file" accept="image/*" data-act="bgFile" style="display:none">
+      </div>`)}
+      ${card("look", "作用范围", "", `
       <div class="mist-row">
         <span class="mist-lb">铺到哪</span>
         <span class="mist-ctl">
@@ -3966,8 +4146,8 @@ class MistEnhancer extends Plugin {
             <option value="editor">仅编辑区</option>
           </select>
         </span>
-      </div>
-      <div class="mist-grp">铺法</div>
+      </div>`)}
+      ${card("float", "铺法", "", `
       <div class="mist-row">
         <span class="mist-lb">缩放</span>
         <span class="mist-ctl">
@@ -3987,12 +4167,15 @@ class MistEnhancer extends Plugin {
             <option value="bottom">靠下</option>
           </select>
         </span>
+      </div>` + note("自己上传的图会压到 1920px 宽并转 JPEG 存进 data.json，避免跟着云同步来回传。要看见图，需把「颜色与透明」里对应区域的透明度调低。"))}
       </div>
-      <div class="mist-hint">自己上传的图会压到 1920px 宽并转 JPEG 存进 data.json，避免跟着云同步来回传。要看见图，需把「颜色与透明」里对应区域的透明度调低。</div>
     </div>
 
     <div class="mist-pane" id="pane-float">
-      <div class="mist-hint">浮动布局 = 侧边面板<b>取消固定</b>后压在编辑区之上的浮层（面板右上角的图钉）。这里管它的玻璃外观与弹出动画，左侧文档树、右侧面板都适用。</div>
+      ${head("浮动面板", "浮动布局的玻璃外观与弹出动画")}
+      ${note("浮动布局 = 侧边面板<b>取消固定</b>后压在编辑区之上的浮层（面板右上角的图钉）。这里管它的玻璃外观与弹出动画，左侧文档树、右侧面板都适用。", true)}
+      <div class="mist-card-grid">
+      ${card("float", "基础", "", `
       <div class="mist-row">
         <span class="mist-lb">启用玻璃效果</span>
         <span class="mist-ctl">
@@ -4006,8 +4189,8 @@ class MistEnhancer extends Plugin {
           <input type="checkbox" class="b3-check" data-fk="pinBtn">
           <span class="mist-hint" style="margin:0">浮动面板的标题栏右端放一个图钉：点一下把面板钉住（这一次不再随鼠标移开收起），再点一下松钉。布局仍然是浮动，玻璃外观不变</span>
         </span>
-      </div>
-      <div class="mist-grp">玻璃</div>
+      </div>`)}
+      ${card("color", "玻璃", "七项参数分别控制磨砂质感", `
       <div class="mist-row">
         <span class="mist-lb">圆角</span>
         <span class="mist-ctl"><input class="mist-range" type="range" min="0" max="32" step="1" data-k="floatRadius"><span class="mist-num" data-v="floatRadius"></span></span>
@@ -4038,10 +4221,8 @@ class MistEnhancer extends Plugin {
           <input type="checkbox" class="b3-check" data-fk="grain">
           <span class="mist-hint" style="margin:0">叠一层噪点，比纯模糊更像毛玻璃</span>
         </span>
-      </div>
-      <div class="mist-hint">「外间距」是面板离窗口上下的留白；离左边最多只能到 6px —— 思源收起面板时的位移是写死的，超过会出现一条露边。</div>
-      <div class="mist-sep"></div>
-      <div class="mist-grp">弹出动画</div>
+      </div>` + note("「外间距」是面板离窗口上下的留白；离左边最多只能到 6px —— 思源收起面板时的位移是写死的，超过会出现一条露边。"), "7 项")}
+      ${card("look", "弹出动画", "", `
       <div class="mist-row">
         <span class="mist-lb">方案</span>
         <span class="mist-ctl">
@@ -4062,16 +4243,17 @@ class MistEnhancer extends Plugin {
           </select>
         </span>
       </div>
-      <div class="mist-row">
-        <span class="mist-lb"></span>
-        <span class="mist-ctl"><button class="mist-btn primary" data-act="previewFloat">▶ 播放一次</button></span>
+      <div class="mist-btn-row" style="margin-top:8px">
+        <button class="mist-btn primary" data-act="previewFloat">▶ 播放一次</button>
       </div>
-      <div class="mist-hint" id="mistFloatHint"></div>
-      <div class="mist-hint">动画由插件在检测到面板浮出时补一次 class 触发：思源的浮动面板是靠改 inline style 显示/隐藏的，纯 CSS 动画不会被自动重播，这是唯一的挂法。位移类动画都作用在面板内部的内容层，绝不动外层的 transform —— 那个位移负责把面板推到图标栏右边，动了就会错位。</div>
+      <div class="mist-hint" id="mistFloatHint"></div>` + note("动画由插件在检测到面板浮出时补一次 class 触发：思源的浮动面板是靠改 inline style 显示/隐藏的，纯 CSS 动画不会被自动重播，这是唯一的挂法。位移类动画都作用在面板内部的内容层，绝不动外层的 transform —— 那个位移负责把面板推到图标栏右边，动了就会错位。"))}
+      </div>
     </div>
 
     <div class="mist-pane" id="pane-font">
-      <div class="mist-grp">正文</div>
+      ${head("字体", "正文、文档树、标题各自独立")}
+      <div class="mist-card-grid">
+      ${card("font", "正文", "", `
       <div class="mist-row">
         <span class="mist-lb">字体</span>
         <span class="mist-ctl">
@@ -4086,8 +4268,8 @@ class MistEnhancer extends Plugin {
       <div class="mist-row">
         <span class="mist-lb">字重</span>
         <span class="mist-ctl"><input class="b3-text-field" type="number" min="100" max="900" step="10" data-k="editorWeight" style="width:88px"><span class="mist-num" data-v="editorWeight"></span></span>
-      </div>
-      <div class="mist-grp">文档树</div>
+      </div>`)}
+      ${card("icon", "文档树", "", `
       <div class="mist-row">
         <span class="mist-lb">字体</span>
         <span class="mist-ctl">
@@ -4102,15 +4284,12 @@ class MistEnhancer extends Plugin {
       <div class="mist-row">
         <span class="mist-lb">字重</span>
         <span class="mist-ctl"><input class="b3-text-field" type="number" min="100" max="900" step="10" data-k="treeWeight" style="width:88px"><span class="mist-num" data-v="treeWeight"></span></span>
-      </div>
-
-      <div class="mist-grp">多级标题</div>
+      </div>`)}
+      ${card("look", "多级标题", "H1–H6 统一字重", `
       <div class="mist-row">
         <span class="mist-lb">字重</span>
         <span class="mist-ctl"><input class="b3-text-field" type="number" min="100" max="900" step="10" data-k="headingWeight" style="width:88px"><span class="mist-num" data-v="headingWeight"></span></span>
-      </div>
-      <div class="mist-hint">H1–H6 统一字重。思源默认 600，比正文重、层级靠字号区分。填 530 左右更细；想按层级分别设暂不支持，先统一一个值。</div>
-
+      </div>` + note("H1–H6 统一字重。思源默认 600，比正文重、层级靠字号区分。填 530 左右更细；想按层级分别设暂不支持，先统一一个值。"))}
       <div class="mist-fontpick" data-fontpick>
         <div class="mist-picker-top">
           <input class="b3-text-field" type="text" placeholder="搜索字体名" data-fsearch>
@@ -4118,8 +4297,7 @@ class MistEnhancer extends Plugin {
         </div>
         <div class="mist-fontlist" data-flist></div>
       </div>
-
-      <div class="mist-grp">文档标题</div>
+      ${card("font", "文档标题", "", `
       <div class="mist-row">
         <span class="mist-lb">字号</span>
         <span class="mist-ctl"><input class="mist-range" type="range" min="16" max="46" step="0.5" data-k="titleSize"><span class="mist-num" data-v="titleSize"></span></span>
@@ -4127,13 +4305,52 @@ class MistEnhancer extends Plugin {
       <div class="mist-row">
         <span class="mist-lb">字重</span>
         <span class="mist-ctl"><input class="b3-text-field" type="number" min="100" max="900" step="10" data-k="titleWeight" style="width:88px"><span class="mist-num" data-v="titleWeight"></span></span>
+      </div>` + note("标题字号独立于正文，改正文不会带着标题一起变。字体名带空格会自动加引号，多个字体可用英文逗号分隔。点「选择」可从<b>本机已安装字体</b>里挑（列表可上下滚动，每行用字体自身显示），也可以直接手打字体名。字重缺省 600（思源原生半粗档），想更细可填 400–550 之间的数（需本机字体为可变字体才显中间档）。"))}
       </div>
-      <div class="mist-hint">标题字号独立于正文，改正文不会带着标题一起变。字体名带空格会自动加引号，多个字体可用英文逗号分隔。点「选择」可从<b>本机已安装字体</b>里挑（列表可上下滚动，每行用字体自身显示），也可以直接手打字体名。字重缺省 600（思源原生半粗档），想更细可填 400–550 之间的数（需本机字体为可变字体才显中间档）。</div>
+    </div>
+
+    <div class="mist-pane" id="pane-ref">
+      ${head("双链", "文字与底部虚线，颜色按模式分别记忆", `<button class="mist-btn mist-pane-act" data-act="resetRef">恢复原生样式</button>`)}
+      <div class="mist-card-grid">
+      ${card("ref", "双链文字", "只作用于正文里的双链", `
+      <div class="mist-row">
+        <span class="mist-lb">文字粗度</span>
+        <span class="mist-ctl">
+          <span class="mist-seg" id="mistRefWeight">
+            <button data-refw="400">原样</button><button data-refw="500">500</button>
+            <button data-refw="600">600</button><button data-refw="700">700</button>
+          </span>
+        </span>
+      </div>
+      <div class="mist-row">
+        <span class="mist-lb">文字颜色</span>
+        <span class="mist-ctl">
+          <span class="mist-sw" data-sw="refTextColor" title="点一下在下方展开取色器"></span>
+          <span class="mist-num" data-v="refTextColor"></span>
+          <button class="mist-btn" data-act="clearRefText">清除</button>
+        </span>
+      </div>`)}
+      ${card("color", "底部虚线", "", `
+      <div class="mist-row">
+        <span class="mist-lb">虚线颜色</span>
+        <span class="mist-ctl">
+          <span class="mist-sw" data-sw="refLineColor" title="点一下在下方展开取色器"></span>
+          <span class="mist-num" data-v="refLineColor"></span>
+          <button class="mist-btn" data-act="clearRefLine">清除</button>
+        </span>
+      </div>
+      <div class="mist-row">
+        <span class="mist-lb">虚线粗细</span>
+        <span class="mist-ctl"><input class="mist-range" type="range" min="0.5" max="3" step="0.5" data-k="refThick"><span class="mist-num" data-v="refThick"></span></span>
+      </div>` + note("颜色按浅色 / 暗色分别记忆；「清除」= 回落思源原生。只作用于正文里的双链文字，不影响超链接、虚拟块引用和文档树。"))}
+      </div>
     </div>
 
     <div class="mist-pane" id="pane-icon">
-      <div class="mist-hint">只替换<b>没有单独设过图标</b>的条目。你自己换过图标的文档会保持原样，点图标仍然能正常换。</div>
-      <div class="mist-grp">笔记本默认图标</div>
+      ${head("文档树图标", "只替换没有单独设过图标的条目")}
+      ${note("只替换<b>没有单独设过图标</b>的条目。你自己换过图标的文档会保持原样，点图标仍然能正常换。", true)}
+      <div class="mist-card-grid">
+      ${card("icon", "笔记本默认图标", "", `
       <div class="mist-row">
         <span class="mist-lb">图标</span>
         <span class="mist-ctl">
@@ -4147,8 +4364,8 @@ class MistEnhancer extends Plugin {
           <span class="mist-num" style="width:auto" data-iccount="nb"></span>
         </div>
         <div class="mist-grid" data-grid="nb"></div>
-      </div>
-      <div class="mist-grp">文档默认图标</div>
+      </div>`)}
+      ${card("icon", "文档默认图标", "", `
       <div class="mist-row">
         <span class="mist-lb">图标</span>
         <span class="mist-ctl">
@@ -4162,26 +4379,23 @@ class MistEnhancer extends Plugin {
           <span class="mist-num" style="width:auto" data-iccount="doc"></span>
         </div>
         <div class="mist-grid" data-grid="doc"></div>
-      </div>
+      </div>`)}
       <div class="mist-hint" id="mistIconStat"></div>
+      </div>
     </div>
 
     <div class="mist-pane" id="pane-about">
-      <div class="mist-grp">状态</div>
-      <div class="mist-about" id="mistAbout"></div>
-      <div class="mist-sep"></div>
-      <div class="mist-grp">操作</div>
-      <div class="mist-row">
-        <span class="mist-lb"></span>
-        <span class="mist-ctl">
-          <button class="mist-btn" data-act="resetAll">恢复本模式默认</button>
-          <button class="mist-btn" data-act="exportCfg">导出设置</button>
-          <button class="mist-btn" data-act="importCfg">导入设置</button>
-          <input type="file" accept=".json" data-act="cfgFile" style="display:none">
-        </span>
-      </div>
-      <div class="mist-sep"></div>
-      <div class="mist-grp">说明</div>
+      ${head("关于", "状态、操作与说明")}
+      <div class="mist-card-grid">
+      ${card("about", "状态", "", `<div class="mist-about" id="mistAbout"></div>`)}
+      ${card("reset", "操作", "", `
+      <div class="mist-btn-row">
+        <button class="mist-btn" data-act="resetAll">恢复本模式默认</button>
+        <button class="mist-btn" data-act="exportCfg">导出设置</button>
+        <button class="mist-btn" data-act="importCfg">导入设置</button>
+        <input type="file" accept=".json" data-act="cfgFile" style="display:none">
+      </div>`)}
+      ${card("about", "说明", "", `
       <div class="mist-about">
         <b>只在薄雾主题下工作。</b>判定依据是思源写在 <code>&lt;html&gt;</code> 上的
         <code>data-light-theme</code> / <code>data-dark-theme</code>；切到别的主题时，
@@ -4190,7 +4404,9 @@ class MistEnhancer extends Plugin {
         不装插件也完整。本插件只负责「需要面板和记忆」的部分。<br><br>
         <b>图标不打包。</b>选择器里列出的是你当前启用图标包的全部 symbol，
         直接从页面上的 <code>&lt;symbol&gt;</code> 读，插件体积不因图标变胖。
+      </div>`)}
       </div>
+    </div>
     </div>
   </div>
 </div>`;
@@ -4247,6 +4463,38 @@ class MistEnhancer extends Plugin {
     });
     e('[data-act="previewFloat"]').addEventListener("click", () => this.previewFloatAnim());
 
+    /* 双链（0.2.38）：粗度分段不走 [data-k]（那边默认落到 state.font）。 */
+    ea("[data-refw]").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.ref.weight = Number(b.getAttribute("data-refw"));
+        ea("[data-refw]").forEach((x) => x.classList.toggle("on", x === b));
+        this.apply();
+        this.syncLabels(root);
+        this.saveState();
+      });
+    });
+    const clrRefText = e('[data-act="clearRefText"]');
+    if (clrRefText) clrRefText.addEventListener("click", () => {
+      state[this.editMode].refTextColor = "";
+      this.closeColorPicker(root);
+      this.apply(); this.syncControls(root); this.saveState();
+    });
+    const clrRefLine = e('[data-act="clearRefLine"]');
+    if (clrRefLine) clrRefLine.addEventListener("click", () => {
+      state[this.editMode].refLineColor = "";
+      this.closeColorPicker(root);
+      this.apply(); this.syncControls(root); this.saveState();
+    });
+    const resetRef = e('[data-act="resetRef"]');
+    if (resetRef) resetRef.addEventListener("click", () => {
+      state.ref = { weight: 400, thick: 1 };
+      state[this.editMode].refTextColor = "";
+      state[this.editMode].refLineColor = "";
+      this.closeColorPicker(root);
+      this.apply(); this.syncControls(root); this.saveState();
+      showMessage("已恢复思源原生双链样式", 1600, "info");
+    });
+
     /* 数值控件（颜色不走这里，见下面自绘取色器） */
     ea("[data-k]").forEach((el) => {
       const k = el.getAttribute("data-k");
@@ -4263,6 +4511,8 @@ class MistEnhancer extends Plugin {
         } else if (FLOAT_KMAP[k]) {
           /* floatRadius → state.float.radius */
           state.float[FLOAT_KMAP[k]] = val;
+        } else if (k === "refThick") {
+          state.ref.thick = val;
         } else {
           state.font[k] = val;
         }
@@ -4593,7 +4843,11 @@ class MistEnhancer extends Plugin {
     const row = sw.closest(".mist-row");
     if (row && row.parentElement) row.parentElement.insertBefore(cp, row.nextSibling);
     cp._key = key;
-    const hsv = rgbToHsv(hexToRgb(this.state[this.editMode][key]));
+    /* 双链颜色允许留空（跟随原生）：空值打开取色器时给个合理起点，
+       别让 hexToRgb("") 落到白色。 */
+    const seed = this.state[this.editMode][key] ||
+      (key === "refTextColor" ? "#2b3038" : "#8957e5");
+    const hsv = rgbToHsv(hexToRgb(seed));
     cp._h = hsv[0];
     cp._s = hsv[1];
     cp._v = hsv[2];
@@ -4659,6 +4913,11 @@ class MistEnhancer extends Plugin {
     set('[data-k="titleWeight"]', this.state.font.titleWeight);
     const fl = this.state.float || {};
     Object.keys(FLOAT_KMAP).forEach((k) => set('[data-k="' + k + '"]', fl[FLOAT_KMAP[k]]));
+    /* 双链（0.2.38） */
+    const rf = this.state.ref || {};
+    set('[data-k="refThick"]', rf.thick);
+    root.querySelectorAll("[data-refw]").forEach((b) =>
+      b.classList.toggle("on", Number(b.getAttribute("data-refw")) === Number(rf.weight || 400)));
     ["enable", "pinBtn", "grain"].forEach((k) => {
       const cb = root.querySelector('[data-fk="' + k + '"]');
       if (cb) cb.checked = !!fl[k];
@@ -4675,7 +4934,7 @@ class MistEnhancer extends Plugin {
     /* 取色器开着（切了明暗、套了预设）就按新值重画，别停在旧色上 */
     const cp = root._mistCp;
     if (cp && cp.classList.contains("on") && cp._key) {
-      const hsv = rgbToHsv(hexToRgb(c[cp._key]));
+      const hsv = rgbToHsv(hexToRgb(c[cp._key] || "#8957e5"));
       cp._h = hsv[0];
       cp._s = hsv[1];
       cp._v = hsv[2];
@@ -4690,10 +4949,11 @@ class MistEnhancer extends Plugin {
       if (el) el.textContent = text;
     };
     for (const k of ["sideAlpha", "editorAlpha", "dockAlpha", "topAlpha"]) put(k, c[k] + "%");
-    for (const k of ["sideColor", "editorColor", "dockColor", "topColor"]) {
-      put(k, c[k]);
+    for (const k of ["sideColor", "editorColor", "dockColor", "topColor", "refTextColor", "refLineColor"]) {
+      const isRef = k === "refTextColor" || k === "refLineColor";
+      put(k, c[k] || (isRef ? (k === "refTextColor" ? "跟随正文" : "主题默认") : c[k]));
       const sw = root.querySelector('[data-sw="' + k + '"]');
-      if (sw) sw.style.backgroundColor = c[k];
+      if (sw) sw.style.backgroundColor = c[k] || (isRef ? "transparent" : c[k]);
     }
     put("contrast", this.state.contrast + "%");
     put("editorSize", this.state.font.editorSize + "px");
@@ -4711,6 +4971,21 @@ class MistEnhancer extends Plugin {
     put("floatShadow", (fl.shadow / 100).toFixed(2));
     put("floatGap", fl.gap + "px");
     put("floatDur", fl.dur + "ms");
+    put("refThick", (this.state.ref || {}).thick + "px");
+    /* 重设计版滑块是「蓝色渐变轨道 + 白色圆点」：填充比例写在 --p 上，
+       每次回填 / 拖动 / 套预设都要跟着 value 重画（纯视觉，不碰 state）。 */
+    this.paintRanges(root);
+  }
+
+  paintRanges(root) {
+    if (!root) return;
+    root.querySelectorAll(".mist-range").forEach((el) => {
+      const min = Number(el.min || 0);
+      const max = Number(el.max || 100);
+      const v = Number(el.value);
+      const p = max > min ? ((v - min) / (max - min)) * 100 : 50;
+      el.style.setProperty("--p", p.toFixed(1) + "%");
+    });
   }
 
   renderThumb(root) {
